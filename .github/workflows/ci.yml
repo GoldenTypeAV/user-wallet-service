@@ -1,0 +1,105 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  quality:
+    name: Lint and types
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.11.6"
+          enable-cache: true
+
+      - run: uv sync --frozen
+
+      - name: PEP8 / lint
+        run: |
+          uv run ruff check .
+          uv run ruff format --check .
+
+      - name: Type check
+        run: uv run mypy app
+
+  tests:
+    name: Tests
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: wallet
+          POSTGRES_PASSWORD: wallet
+          POSTGRES_DB: wallet_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U wallet -d wallet_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      DATABASE_URL: postgresql+asyncpg://wallet:wallet@localhost:5432/wallet_test
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.11.6"
+          enable-cache: true
+
+      - run: uv sync --frozen
+
+      - name: Verify migrations apply and match the models
+        run: |
+          uv run alembic upgrade head
+          uv run alembic check
+          uv run alembic downgrade base
+
+      - name: Test suite
+        run: uv run pytest --cov=app --cov-report=term-missing
+
+  docker:
+    name: Docker compose
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and start the stack
+        run: docker compose up --build -d
+
+      - name: Wait for the api to become healthy
+        run: |
+          for _ in $(seq 1 40); do
+            status=$(docker inspect --format '{{.State.Health.Status}}' user-wallet-api-1)
+            [ "$status" = "healthy" ] && exit 0
+            sleep 3
+          done
+          docker compose logs
+          exit 1
+
+      - name: Smoke test the documented endpoints
+        run: |
+          set -eux
+          wallet=$(curl -sf -X POST http://localhost:8000/api/v1/wallets | python3 -c 'import json,sys; print(json.load(sys.stdin)["wallet_id"])')
+          curl -sf -X POST "http://localhost:8000/api/v1/wallets/$wallet/operation" \
+            -H 'Content-Type: application/json' \
+            -d '{"operation_type": "DEPOSIT", "amount": 1000}'
+          balance=$(curl -sf "http://localhost:8000/api/v1/wallets/$wallet" | python3 -c 'import json,sys; print(json.load(sys.stdin)["balance"])')
+          test "$balance" = "1000"
+
+      - name: Tests inside the container
+        run: docker compose run --rm tests
+
+      - name: Tear down
+        if: always()
+        run: docker compose down -v
